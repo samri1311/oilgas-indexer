@@ -7,13 +7,18 @@ import sys
 # Windows redirects use a code page without emoji; do not crash on them
 sys.stdout.reconfigure(errors="replace")
 
+from seed_files import add_lines
+
+# Public query services ask scripts to identify themselves
+USER_AGENT = "seed-discovery-script/1.0"
+
 WIKIDATA_ENDPOINT = "https://query.wikidata.org/sparql"
 DBPEDIA_ENDPOINT = "https://dbpedia.org/sparql"
 
 # --- Wikidata Query ---
 WIKIDATA_QUERY = """
 SELECT DISTINCT ?company ?companyLabel ?website WHERE {
-  ?company wdt:P452 wd:Q23442;    # oil and gas industry
+  ?company wdt:P452 wd:Q862571;   # petroleum industry
            wdt:P856 ?website.     # official website
   SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
 }
@@ -28,7 +33,7 @@ SELECT DISTINCT ?company ?website WHERE {
 """
 
 def fetch_sparql_results(endpoint, query):
-    sparql = SPARQLWrapper(endpoint)
+    sparql = SPARQLWrapper(endpoint, agent=USER_AGENT)
     sparql.setQuery(query)
     sparql.setReturnFormat(JSON)
     sparql.setTimeout(60)
@@ -65,12 +70,9 @@ def main():
     all_urls = sorted(set(wikidata_urls | dbpedia_urls))
     print(f"🧩 Total unique sites discovered: {len(all_urls)}")
 
-    # --- Write to file ---
-    with open("external_seeds.txt", "w", encoding="utf-8") as f:
-        for url in all_urls:
-            f.write(url + "\n")
-
-    print("💾 Saved to external_seeds.txt")
+    # --- Add to the seed file, keeping what is already there ---
+    added = add_lines("external_seeds.txt", all_urls)
+    print(f"💾 Added {added} new addresses to external_seeds.txt")
 
 if __name__ == "__main__":
     main()

@@ -87,9 +87,10 @@ oilgas-indexer/
 │   └── settings.py
 ├── tests/
 ├── data/corpus/               # collected text
-├── discover_seeds.py          # helper scripts
-├── feed_collector.py
-├── index_search.py
+├── discover_seeds.py          # company websites from Wikidata and DBpedia
+├── feed_collector.py          # articles and publishers from news feeds
+├── index_search.py            # new sites from saved HTML pages
+├── seed_files.py              # shared by the three scripts above
 ├── requirements.txt
 └── scrapy.cfg
 ```
@@ -134,6 +135,19 @@ Press `Ctrl+C` once to stop cleanly. Unfinished URLs are saved to `pending_backu
 
 ---
 
+## Finding More Seeds (optional)
+
+Run these from the project folder before a crawl. They add to the seed files without removing what is there.
+
+```bash
+python discover_seeds.py
+python feed_collector.py
+```
+
+They can add hundreds of addresses, which makes the next crawl much longer.
+
+---
+
 ## Running the Tests
 
 The tests need no network or browser.
@@ -161,7 +175,7 @@ Pages with less than 300 characters of text are not saved.
 
 - Pages load one at a time, so large crawls are slow
 - Some sites block automated visitors; their pages are skipped
-- The helper scripts have known bugs: `discover_seeds.py` queries the wrong Wikidata item, `feed_collector.py` misses some feeds, and `index_search.py` reads a folder that does not exist
+- The crawler stores cleaned text only, so `index_search.py` has nothing to scan unless you put `.html` pages in `crawled_pages/`
 
 ---
 
