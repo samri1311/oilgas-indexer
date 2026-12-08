@@ -1,7 +1,9 @@
 import scrapy
 import requests
+from scrapy.exceptions import IgnoreRequest
+from scrapy.spidermiddlewares.httperror import HttpError
 from scrapy_selenium import SeleniumRequest
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 from bs4 import BeautifulSoup
 import re
 import os
@@ -35,7 +37,9 @@ OILGAS_KEYWORDS = [
 DENYLIST_DOMAINS = {
     "youtube.com", "x.com", "twitter.com", "facebook.com", "linkedin.com",
     "instagram.com", "tiktok.com", "reddit.com", "wikipedia.org",
-    "osti.gov", "politico.com", "politicopro.com", "copyright.gov", "eenews.net"
+    "osti.gov", "politico.com", "politicopro.com", "copyright.gov", "eenews.net",
+    # share buttons: the article title in the address would otherwise look relevant
+    "whatsapp.com", "wa.me", "t.me", "telegram.me"
 }
 
 def extract_domain(url):
@@ -64,6 +68,31 @@ BLOCK_PAGE_TITLES = ("attention required! | cloudflare", "just a moment...", "ac
 
 def is_block_page(title):
     return (title or "").strip().lower() in BLOCK_PAGE_TITLES
+
+# Sign-in and account pages hold no content worth saving
+ACCOUNT_SEGMENTS = {
+    "login", "log-in", "logout", "signin", "sign-in", "signup", "sign-up",
+    "my-account", "cart", "checkout", "forgot-password", "reset-password",
+}
+
+def is_account_page(url):
+    for segment in urlparse(url).path.lower().split("/"):
+        name = segment.split(".")[0]
+        if name in ACCOUNT_SEGMENTS or name.endswith("-login"):
+            return True
+    return False
+
+# Query parameters that only track where a click came from
+TRACKING_PARAMS = {"campaignvalue", "gclid", "fbclid"}
+
+def strip_tracking(url):
+    parsed = urlparse(url)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    kept = [(k, v) for k, v in pairs
+            if not k.lower().startswith("utm_") and k.lower() not in TRACKING_PARAMS]
+    if len(kept) == len(pairs):
+        return url
+    return parsed._replace(query=urlencode(kept)).geturl()
 
 def is_denied(url):
     """True if the URL's host is a denylisted domain or one of its subdomains."""
@@ -221,7 +250,8 @@ class OilGasSpider(scrapy.Spider):
         self.domain_data_size = {}
         self.discovered_domains = set()
         # Hand-picked seed sites are trusted as relevant
-        self.relevant_domains = {extract_domain(u) for u in self.start_urls if not is_denied(u)}
+        self.seed_domains = {extract_domain(u) for u in self.start_urls if not is_denied(u)}
+        self.relevant_domains = set(self.seed_domains)
         self.queued = set()            # URLs already requested in this run
         self.domain_queued_count = {}
         self.query_variants = {}
@@ -300,6 +330,12 @@ class OilGasSpider(scrapy.Spider):
             self.logger.warning(f"⚠️ {domain} failed {self.domain_failures[domain]} times in a row → skipping for this run.")
 
 
+    def next_priority(self, domain):
+        """Each further URL from a site ranks lower, so sites take turns."""
+        count = self.domain_queued_count.get(domain, 0)
+        self.domain_queued_count[domain] = count + 1
+        return -count
+
     def load_new_external_seeds(self):
         new_seeds = []
         if os.path.exists("known_domains.txt"):
@@ -316,43 +352,6 @@ class OilGasSpider(scrapy.Spider):
 
         self.logger.info(f"[AUTO-EXPAND] Loaded {len(new_seeds)} new seed URLs from known domains.")
         return new_seeds
-
-    def compute_priority(self, url, snippet, text=""):
-        # Compute adaptive crawl priority based on relevance and domain health.
-        
-        domain = urlparse(url).netloc
-        url_lower = url.lower()
-        snippet_lower = snippet.lower()
-        text_lower = text.lower() if text else ""
-
-        #-- Base score from relevance --
-        score = sum(k in snippet.lower() for k in OILGAS_KEYWORDS)
-
-        # Penalize stalled or oversampled domains
-        if domain in getattr(self, "stalled_domains", set()):
-            return 0
-
-        page_count = self.domain_page_count.get(domain, 0)
-        if page_count> 50:
-            score-=2
-
-        # - Keyword boost from URL/domain ---
-        for kw in OILGAS_KEYWORDS:
-            if kw in domain or kw in url_lower:
-                score += 5
-                break
-        
-        for kw in OILGAS_KEYWORDS:
-            if kw in text.lower():
-                score += 2
-                break
-
-        # --- Link graph bonus: importance of this node --
-        outlinks = len(self.url_graph.get(url, []))
-        if outlinks > 5:       
-            score += min(outlinks / 10,3)
-            score+=1
-        return max(score, 0)
 
     def merge_discoveries(self):
         """Merge newly discovered domains and URLs from previous runs."""
@@ -492,6 +491,7 @@ class OilGasSpider(scrapy.Spider):
                 errback = self.handle_error,
                 wait_time = 15,
                 dont_filter = True,
+                priority = self.next_priority(extract_domain(url)),
                 )
         self.logger.info("✅ All SeleniumRequests yielded to Scrapy — waiting for scheduler...")                  
         
@@ -605,6 +605,10 @@ class OilGasSpider(scrapy.Spider):
             self.record_failure(current_domain)
             return
 
+        if is_account_page(response.url):
+            self.logger.info(f"[SKIP] Sign-in or account page: {url}")
+            return
+
         if is_block_page(response.xpath("//title/text()").get()):
             self.logger.warning(f"🚧 Blocked by the site, not saving: {url}")
             self.record_failure(current_domain)
@@ -614,13 +618,6 @@ class OilGasSpider(scrapy.Spider):
             self.logger.info(f"🗺️ Sitemap detected at {response.url} — delegating to handle_sitemap()")
             yield from self.handle_sitemap(response)
             return    
-
-        links = response.xpath("//a[@href]/@href").getall()
-        if len(links) > 1000:
-            self.logger.warning(f"⚠️ {current_domain} generated {len(links)} links → blacklisted")
-            self.blacklist.add(current_domain)
-            return    
-
 
         print(f"🕸️  Parsing response from {response.url}")
 
@@ -653,20 +650,6 @@ class OilGasSpider(scrapy.Spider):
         self.visited.add(url)
         page_text = clean_text(response.text) # clean snippet preview
 
-        is_rel = False
-        snippet = page_text[:600].lower()
-        base_domain = urlparse(url).netloc.replace("www.", "")
-
-        if base_domain not in self.relevant_domains:
-            if self.is_relevant(url, snippet):
-                self.relevant_domains.add(base_domain)
-                is_rel = True 
-                self.logger.info(f"🌍 Marked domain as oil & gas relevant: {base_domain}")
-            else:
-                self.logger.debug(f"[SKIP] Irrelevant domain: {base_domain}")
-        else:
-            is_rel = True                     
-
         if not page_text:
             if not hasattr(self, "empty_retry"):
                 self.empty_retry = set()
@@ -678,32 +661,56 @@ class OilGasSpider(scrapy.Spider):
             else:
                 self.logger.debug(f"🧹 Skipping {url} permanently after empty retry.")    
             return
-        snippet = page_text[:600].lower()
-        base_domain = urlparse(url).netloc.replace("www.", "")
-
-        if base_domain not in self.relevant_domains:
-            if self.is_relevant(url, snippet):
-                self.relevant_domains.add(base_domain)
-                self.logger.info(f"🌍 Marked domain as oil & gas relevant: {base_domain}")
-            else:
-                self.logger.debug(f"[SKIP] Irrelevant domain: {base_domain}") 
+        # Hand-picked sites are trusted; any other page must qualify on its own text
+        is_rel = (current_domain in self.seed_domains
+                  or self.is_relevant(url, page_text[:3000].lower()))
+        if is_rel:
+            self.relevant_domains.add(current_domain)
         title = response.xpath("//title/text()").get() or ""      
 
         # --- Record metrics for brain learning ---
         latency= time.time() - start_time
         self.brain.record_latency(latency)
-        self.brain.record_page(True)
+        self.brain.record_page(is_rel)
         self.brain.update_domain_reputation(current_domain, is_rel)
 
         # --- Discover new external domains ---
-        raw_links = response.xpath("//a[@href]/@href").getall()
         links = []
-        for href in raw_links:
-            absolute = urljoin(response.url, href.strip()).split("#")[0]
+        link_texts = {}
+        for anchor in response.xpath("//a[@href]"):
+            href = anchor.attrib["href"].strip()
+            absolute = strip_tracking(urljoin(response.url, href).split("#")[0])
             if urlparse(absolute).scheme in ("http", "https"):
                 links.append(absolute)
+                text = " ".join(anchor.xpath(".//text()").getall())
+                link_texts[absolute] = f"{link_texts.get(absolute, '')} {text}".strip()
         links = list(dict.fromkeys(links))
 
+        # --- Track data volume ---
+        timestamp = datetime.utcnow().isoformat() + "Z"
+        page_bytes = len(response.body or b"")
+        page_kb = round(page_bytes / 1024, 2)
+        domain = urlparse(url).netloc.replace("www.", "")
+
+        self.domain_data_size[current_domain] = self.domain_data_size.get(current_domain, 0) + page_kb
+        total_kb = self.domain_data_size[domain]
+
+        # The page is written to the corpus by the item pipeline
+        if is_rel:
+            yield {
+                "url": url,
+                "title": title,
+                "page_content": page_text,
+                "links": links,
+                "timestamp": timestamp,
+                "page_size_kb": page_kb,
+                "total_site_data_kb": total_kb,
+                "domain": current_domain,
+            }
+
+        # Collect the requests and hand them over together. Yielded one by one, a big
+        # page's links trickle in between slow browser loads and other sites crowd it out.
+        follow = []
         for link in links:
             parsed = urlparse(link)
             base_domain = parsed.netloc.replace("www.","")
@@ -711,11 +718,15 @@ class OilGasSpider(scrapy.Spider):
 
             if not base_domain or is_denied(link):
                 continue
-            if parsed.path.lower().endswith(SKIP_EXTENSIONS):
+            if parsed.path.lower().endswith(SKIP_EXTENSIONS) or is_account_page(link):
                 continue
             if base_domain not in self.relevant_domains:
                 # an irrelevant site's own pages are not followed
-                if internal or not self.is_relevant(link, snippet):
+                if internal:
+                    continue
+                # judge an outside link by its own address and link text
+                words = re.sub(r"[^a-z]+", " ", link.lower())
+                if not self.is_relevant(link, f"{words} {link_texts[link]}"):
                     continue
 
             # --- Add to discovered domains and buffer before merge ---
@@ -740,11 +751,6 @@ class OilGasSpider(scrapy.Spider):
                     self.discovered_buffer.clear()
                     self.last_merge_time = now                    
 
-            # --- Compute link priority for later crawl ---
-            if base_domain in self.relevant_domains:
-                priority = 5
-            else:    
-                priority = self.compute_priority(link, snippet)
             key = link.rstrip("/")
             if key in self.visited or key in self.queued or self.detect_stall(base_domain):
                 continue
@@ -758,35 +764,13 @@ class OilGasSpider(scrapy.Spider):
                 if key not in variants and len(variants) >= MAX_QUERY_VARIANTS:
                     continue
                 variants.add(key)
-            heapq.heappush(self.pending, (-priority, link))
+            heapq.heappush(self.pending, (0, link))
+            self.queued.add(key)
+            follow.append(SeleniumRequest(url=link, callback=self.parse,
+                                          errback=self.handle_error, dont_filter=True,
+                                          priority=self.next_priority(base_domain)))
 
-            # Only crawl if high enough priority
-            if priority >= 3:
-                self.queued.add(key)
-                self.domain_queued_count[base_domain] = self.domain_queued_count.get(base_domain, 0) + 1
-                yield SeleniumRequest(url=link, callback=self.parse,
-                                      errback=self.handle_error, dont_filter=True)
-
-        # --- Track data volume ---
-        timestamp = datetime.utcnow().isoformat() + "Z"
-        page_bytes = len(response.body or b"")
-        page_kb = round(page_bytes / 1024, 2)
-        domain = urlparse(url).netloc.replace("www.", "")
-
-        self.domain_data_size[current_domain] = self.domain_data_size.get(current_domain, 0) + page_kb
-        total_kb = self.domain_data_size[domain]
-
-        # The page is written to the corpus by the item pipeline
-        yield {
-            "url": url,
-            "title": title,
-            "page_content": page_text,
-            "links": links,
-            "timestamp": timestamp,
-            "page_size_kb": page_kb,
-            "total_site_data_kb": total_kb,
-            "domain": current_domain,
-        }
+        yield from follow
 
         self.brain.tune(self.logger)
         if self.brain.run_metrics["pages"] %10==0:
@@ -822,9 +806,14 @@ class OilGasSpider(scrapy.Spider):
         except Exception:
             url= "Unknown URL"
 
-        self.logger.warning(f"⚠️ Request failed or timed out: {url}")
+        # A page ruled out by robots.txt is not the site failing
+        # (HttpError also subclasses IgnoreRequest, but it is a real failure)
+        if failure.check(IgnoreRequest) and not failure.check(HttpError):
+            self.logger.info(f"🤖 Not requested (robots.txt or ignored): {url}")
+        else:
+            self.logger.warning(f"⚠️ Request failed or timed out: {url}")
+            self.record_failure(urlparse(url).netloc.replace("www.", ""))
         self.logger.debug(repr(failure))  # detailed traceback for debugging
-        self.record_failure(urlparse(url).netloc.replace("www.", ""))
 
         #   --- Remove from pending queue (to avoid infinite loop) ---
         if hasattr(self, "pending"):

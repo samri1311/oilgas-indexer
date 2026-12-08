@@ -31,7 +31,11 @@ ADDONS = {}
 #USER_AGENT = "oilgas_indexer (+http://www.yourdomain.com)"
 
 # Obey robots.txt rules
-ROBOTSTXT_OBEY = False
+ROBOTSTXT_OBEY = True
+
+# Seconds to wait before loading another page from the same site in the browser.
+# DOWNLOAD_DELAY and AutoThrottle below do not apply to browser-loaded pages.
+SITE_DELAY = 3
 
 # Concurrency and throttling settings
 CONCURRENT_REQUESTS = 4
