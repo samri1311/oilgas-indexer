@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Logs and local tools
+logs/
+oilgas_indexer/chromedriver-win64/
+
+# Files the crawler writes while running
+crawl_state/
+pending_backup.txt
+discovered_domains.txt
+new_external_seeds.txt
+relevant_domains.txt

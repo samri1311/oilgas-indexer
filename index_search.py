@@ -4,6 +4,10 @@ import os
 from bs4 import BeautifulSoup
 import subprocess
 import threading
+import sys
+
+# Windows redirects use a code page without emoji; do not crash on them
+sys.stdout.reconfigure(errors="replace")
 
 KNOWN_DOMAINS_FILE = "known_domains.txt"
 NEW_EXTERNAL_SEEDS = "new_external_seeds.txt"

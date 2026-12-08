@@ -1,0 +1,16 @@
+# Install with:  python -m pip install -r requirements.txt
+# Tested on Python 3.11. Google Chrome must also be installed.
+
+# Crawler
+Scrapy==2.13.3
+Twisted==25.5.0          # newer releases stop Scrapy 2.13.3 from starting
+scrapy-selenium==0.0.7
+selenium==4.54.0
+webdriver-manager==4.1.2
+beautifulsoup4>=4.12
+lxml>=5.0
+requests>=2.31
+
+# Helper scripts (discover_seeds.py, feed_collector.py)
+SPARQLWrapper>=2.0
+feedparser>=6.0

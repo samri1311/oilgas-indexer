@@ -2,6 +2,10 @@
 from SPARQLWrapper import SPARQLWrapper, JSON
 import re
 import time
+import sys
+
+# Windows redirects use a code page without emoji; do not crash on them
+sys.stdout.reconfigure(errors="replace")
 
 WIKIDATA_ENDPOINT = "https://query.wikidata.org/sparql"
 DBPEDIA_ENDPOINT = "https://dbpedia.org/sparql"

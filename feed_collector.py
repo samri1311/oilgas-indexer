@@ -2,6 +2,10 @@ import requests
 import feedparser
 import os
 from urllib.parse import urlparse
+import sys
+
+# Windows redirects use a code page without emoji; do not crash on them
+sys.stdout.reconfigure(errors="replace")
 
 OILGAS_KEYWORDS = [
     "oil", "gas", "petroleum", "refinery", "pipeline",

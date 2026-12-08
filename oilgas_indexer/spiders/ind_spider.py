@@ -15,6 +15,7 @@ import subprocess
 import threading
 import io
 import random
+import logging
 from oilgas_indexer.utils.text_cleaner import clean_text
 from oilgas_indexer.utils.crawler_brain import CrawlerBrain
 
@@ -113,7 +114,7 @@ def bing_background_discovery(keywords, known_domains_file="known_domains.txt", 
         ])    
 
     }  
-    print("🛰️  Bing discovery thread started in background...")
+    logging.getLogger(__name__).info("🛰️  Bing discovery thread started in background...")
 
     while True:
         try:
@@ -152,12 +153,12 @@ def bing_background_discovery(keywords, known_domains_file="known_domains.txt", 
                 with open(known_domains_file, "a",encoding="utf-8") as f:
                     for d in sorted(new_domains):
                         f.write(d +"\n")
-                print(f"✅ Background added {len(new_domains)} new domains from Bing.")
+                logging.getLogger(__name__).info(f"✅ Background added {len(new_domains)} new domains from Bing.")
             else:
-                print("ℹ️  No new Bing domains this cycle.") 
+                logging.getLogger(__name__).info("ℹ️  No new Bing domains this cycle.") 
 
         except Exception as e:
-            print(f"[Bing background error] {e}")  
+            logging.getLogger(__name__).info(f"[Bing background error] {e}")  
         # sleep before next cycle
         time.sleep(interval)                                              
 
@@ -169,7 +170,7 @@ def run_discovery_scripts():
         subprocess.run(["python", "feed_collector.py"], check=False)
         subprocess.run(["python", "index_search.py"], check=False)
     except Exception as e:
-        print(f"⚠️ Discovery scripts failed: {e}")
+        logging.getLogger(__name__).info(f"⚠️ Discovery scripts failed: {e}")
 
 class OilGasSpider(scrapy.Spider):
     name = "oilgas_indexer"
@@ -406,7 +407,7 @@ class OilGasSpider(scrapy.Spider):
     Step 2: Merge them into a unified list
     Step 3: Begin crawling — auto-expands without external scripts
     """ 
-        print("🚀 start_requests() triggered — preparing URLs...")
+        self.logger.info("🚀 start_requests() triggered — preparing URLs...")
 
         for file in ["known_domains.txt", "external_seeds.txt"]:
             if os.path.exists(file):
@@ -454,8 +455,6 @@ class OilGasSpider(scrapy.Spider):
         all_start_urls = list(set(self.start_urls + seed_urls + domain_urls))
         self.logger.info(f"Starting crawl with {len(all_start_urls)} total start URLs.")
 
-        # Add the print line here for quick feedback
-        print(f"🚀 Launching crawl with {len(all_start_urls)} start URLs.")
 
         # --- Auto-expand if empty ---
         if not all_start_urls:
@@ -472,7 +471,6 @@ class OilGasSpider(scrapy.Spider):
             self.logger.info(f"[FALLBACK] added {len(fallback_seeds)} fallback oil and gas sites.") 
 
         self.logger.info(f"🌍 Starting crawl with {len(all_start_urls)} total start URLs.")    
-        print(f"🚀 Launching crawl with {len(all_start_urls)} start URLs.")
 
         # Resumed URLs go first, then the seeds. All stay in `pending` until they get
         # a response, so an interrupted run does not lose them.
@@ -619,7 +617,7 @@ class OilGasSpider(scrapy.Spider):
             yield from self.handle_sitemap(response)
             return    
 
-        print(f"🕸️  Parsing response from {response.url}")
+        self.logger.info(f"🕸️  Parsing response from {response.url}")
 
         if response.url.endswith(".xml") or "sitemap" in response.url:
             self.logger.info(f"🗺️ Detected sitemap XML: {response.url}")
@@ -817,8 +815,9 @@ class OilGasSpider(scrapy.Spider):
 
         #   --- Remove from pending queue (to avoid infinite loop) ---
         if hasattr(self, "pending"):
-            self.pending = [(p,u) for p,u in self.pending if u!=url]
-            
+            # Scrapy adds a trailing slash to bare domains, so compare without it
+            self.pending = [(p,u) for p,u in self.pending if u.rstrip("/") != url.rstrip("/")]
+
             self.logger.info(f"Removed {url} from pending queue after failure.") 
 
 
