@@ -114,20 +114,8 @@ class PersistentQueuePipeline:
 
         spider.logger.info(f"🧹 Cleaned & saved {url} ({size_kb:.2f} KB) → {filename}")
 
+        # The per-domain page cap is enforced by the spider
         spider.domain_counts[domain] = spider.domain_counts.get(domain, 0) + 1
-
-        domain_pages = [u for u in spider.visited if domain in u]
-        if len(domain_pages) > 350:  #  cap for irrelevant / huge domains
-            spider.logger.info(f"🛑 Capped at {len(domain_pages)} pages for {domain}")
-
-            spider.pending = [
-                entry for entry in spider.pending
-                if domain not in entry[1]
-            ]
-            spider.visited.add(f"{domain}#CAPPED")
-
-            with open(PENDING_FILE, "w", encoding="utf-8"):
-                json.dump(spider.pending, f, indent=2)
-        return item    
+        return item
 
         

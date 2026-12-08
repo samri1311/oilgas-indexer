@@ -88,7 +88,7 @@ class SmartSeleniumMiddleware:
                         try:
                             self.driver.execute_script("arguments[0].scrollIntoView(true);", load_more[0])
                             self.driver.execute_script("arguments[0].click();", load_more[0])
-                            time.slep(2)
+                            time.sleep(2)
                         except Exception as e:
                             # Fallback: JS-based click
                             self.log.debug(f"[LoadMore] Click failed: {e}")
@@ -99,8 +99,10 @@ class SmartSeleniumMiddleware:
                 # --- Try clicking pop-ups like Accept/OK/Close ---
                 try:
                     self.driver.execute_script("""
-                        for (let el of document.querySelectorAll('button, a')) {
-                            if (/accept|agree|close|ok/i.test(el.innerText)) el.click();
+                        // Buttons only, and the whole label must match, so links are never followed
+                        const labels = /^(accept|accept all|accept cookies|accept all cookies|allow all|i accept|i agree|agree|got it|ok|okay|close)$/i;
+                        for (let el of document.querySelectorAll('button, input[type="button"]')) {
+                            if (labels.test((el.innerText || el.value || '').trim())) el.click();
                         }
                     """)
                 except Exception:
@@ -115,6 +117,7 @@ class SmartSeleniumMiddleware:
             # Wait for JS-heavy sections to stabilize
             time.sleep(2)
             html = self.driver.page_source
+            current_url = self.driver.current_url  # read before any restart
             self.page_counter += 1
 
             # Restart Selenium after every 80 pages (memory cleanup)
@@ -124,7 +127,7 @@ class SmartSeleniumMiddleware:
 
             # Return rendered HTML as Scrapy Response
             return HtmlResponse(
-                url=self.driver.current_url,
+                url=current_url,
                 body=html,
                 encoding="utf-8",
                 request=request,

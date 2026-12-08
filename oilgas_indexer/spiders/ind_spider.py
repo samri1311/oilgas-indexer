@@ -12,7 +12,6 @@ from datetime import datetime
 import subprocess
 import threading
 import io
-from rapidfuzz import fuzz, process
 import random
 from oilgas_indexer.utils.text_cleaner import clean_text
 from oilgas_indexer.utils.crawler_brain import CrawlerBrain
@@ -44,6 +43,23 @@ def extract_domain(url):
     domain = urlparse(url).netloc.lower()
     domain = domain.replace("www.", "")
     return domain
+
+# Common words that appear on many unrelated pages; they cannot make a page relevant on their own
+WEAK_KEYWORDS = {"energy", "well", "shell", "gem"}
+
+# Files the browser cannot render as a page
+SKIP_EXTENSIONS = (
+    ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".zip", ".rar",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".mp3", ".mp4", ".exe",
+)
+
+MAX_PAGES_PER_DOMAIN = 350
+MAX_CONSECUTIVE_FAILURES = 5
+
+def is_denied(url):
+    """True if the URL's host is a denylisted domain or one of its subdomains."""
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in DENYLIST_DOMAINS)
 
 def bing_background_discovery(keywords, known_domains_file="known_domains.txt", interval=600):
     """
@@ -195,16 +211,20 @@ class OilGasSpider(scrapy.Spider):
         self.url_graph = {}
         self.domain_data_size = {}
         self.discovered_domains = set()
-        self.relevant_domains = set()
+        # Hand-picked seed sites are trusted as relevant
+        self.relevant_domains = {extract_domain(u) for u in self.start_urls if not is_denied(u)}
+        self.queued = set()            # URLs already requested in this run
+        self.domain_queued_count = {}
 
         self.discovered_buffer = set()
         self.last_merge_time = time.time()
 
         self.domain_page_count= {}
-        self.domain_start_time={}
 
         self.domain_failures={}
-        self.blacklist = set()
+        self.load_blacklist()  # Scrapy does not call open_spider() on spiders
+        self.finished = set()          # requested URLs that got a response
+        self.backup_loaded = False
         self.skip_domains = set()
         self.stalled_domains = set()
         self.last_new_domain_time = time.time()
@@ -241,11 +261,8 @@ class OilGasSpider(scrapy.Spider):
          #   self.logger.warning(f"⚠️ Could not start Bing discovery thread: {e}") 
 
     
-    def open_spider(self, spider=None): 
-        """
-        Called once when the spider starts.
-        Loads the persistent blacklist of bad domains.
-        """ 
+    def load_blacklist(self):
+        """Load the persistent blacklist of bad domains."""
         self.blacklist = set()
         if os.path.exists("blacklist.json"):
             try: 
@@ -256,45 +273,21 @@ class OilGasSpider(scrapy.Spider):
             except Exception as e:
                 self.logger.warning(f"⚠️ Could not load blacklist: {e}")
 
-        self.domain_failures = {}
         self.logger.info("✅ Blacklist system initialized.")                     
 
     def detect_stall(self, current_domain):
-        now = time.time()
-        # If domain already blacklisted, skip
-        if current_domain in self.blacklist or current_domain in self.skip_domains:
-            return True
+        """True if this domain should be skipped."""
+        return (current_domain in self.blacklist
+                or current_domain in self.skip_domains
+                or current_domain in self.stalled_domains)
 
-        page_count = self.domain_page_count.get(current_domain, 0)
-        start_time = self.domain_start_time.get(current_domain, 0)
-        
-        if not start_time:
-            self.domain_start_time[current_domain] = now
-            return False
-
-        elapsed = now - start_time    
-
-        if page_count >400 or elapsed > 1800: #  >400 pages OR >30 min
-            self.skip_domains.add(current_domain)
-            self.blacklist.add(current_domain)
-            self.logger.warning(f"⚠️ Domain stall detected: {current_domain} "
-                                f"(page_count={page_count}, time={elapsed/60:.1f}m) → Skipping further URLs.")
-        
-
-            if hasattr(self, "pending"):
-                before = len(self.pending)
-                self.pending = [(p,u) for p,u in self.pending
-                            if urlparse(u).netloc.replace("www.", "")!= current_domain]
-
-                after = len(self.pending)
-                self.logger.info(f"🧹 Pruned pending queue for stalled domain {current_domain}")                
-                try:
-                    with open("blacklist.json", "w", encoding="utf-8") as f:
-                        json.dump(list(self.blacklist), f, indent = 2)
-                except Exception as e:
-                    self.logger.warning(f"⚠️ Could not save updated blacklist: {e}")
-                return True
-            return False    
+    def record_failure(self, domain):
+        """Skip a domain for the rest of this run after repeated failures in a row."""
+        self.domain_failures[domain] = self.domain_failures.get(domain, 0) + 1
+        if (self.domain_failures[domain] >= MAX_CONSECUTIVE_FAILURES
+                and domain not in self.stalled_domains):
+            self.stalled_domains.add(domain)
+            self.logger.warning(f"⚠️ {domain} failed {self.domain_failures[domain]} times in a row → skipping for this run.")
 
 
     def load_new_external_seeds(self):
@@ -414,15 +407,13 @@ class OilGasSpider(scrapy.Spider):
                     for line in lines:
                         f.write(line +"\n")
 
-        self.pending = []
+        backup_urls = []
         if os.path.exists("pending_backup.txt"):
             with open("pending_backup.txt","r", encoding="utf-8") as f:
-                pending_lines = [line.strip() for line in f if line.strip()]
-            if len(set(pending_lines)) >=5:
-                self.pending = [(0, url) for url in sorted(set(pending_lines))]    
-                self.logger.info(f"Resumed {len(self.pending)} pending URLs from backup.")
-            else:
-                self.logger.warning("⚠️ Pending queue too small or repetitive — resetting crawl state.")   
+                backup_urls = sorted(set(line.strip() for line in f if line.strip()))
+            self.logger.info(f"Resumed {len(backup_urls)} pending URLs from backup.")
+        self.pending = [(0, url) for url in backup_urls]
+        self.backup_loaded = True
 
         self.merge_discoveries()
         seed_urls, domain_urls = [], []
@@ -474,101 +465,81 @@ class OilGasSpider(scrapy.Spider):
         self.logger.info(f"🌍 Starting crawl with {len(all_start_urls)} total start URLs.")    
         print(f"🚀 Launching crawl with {len(all_start_urls)} start URLs.")
 
-        if self.pending:
-            self.logger.info(f"Resuming from {len(self.pending)} pending URLs.")
-            while self.pending:
-                _, url = heapq.heappop(self.pending)
-                yield SeleniumRequest(
-                    url = url,
-                    callback = self.parse,
-                    errback = self.handle_error,
-                    wait_time = 15,
-                    dont_filter = True,
-                    )
-        else:
-            self.logger.info("No valid pending queue found — starting fresh crawl.")
-            for url in all_start_urls:
-                domain = urlparse(url).netloc.replace("www.", "")
-                self.domain_start_time.setdefault(domain, time.time())
-                
-                yield SeleniumRequest(
-                    url = url,
-                    callback = self.parse,
-                    errback = self.handle_error,
-                    wait_time = 15,
-                    dont_filter = True,
-                    )  
+        # Resumed URLs go first, then the seeds. All stay in `pending` until they get
+        # a response, so an interrupted run does not lose them.
+        to_request = []
+        for url in backup_urls + all_start_urls:
+            key = url.rstrip("/")
+            if key not in self.queued:
+                self.queued.add(key)
+                to_request.append(url)
+        self.pending = [(0, url) for url in to_request]
+
+        for url in to_request:
+            yield SeleniumRequest(
+                url = url,
+                callback = self.parse,
+                errback = self.handle_error,
+                wait_time = 15,
+                dont_filter = True,
+                )
         self.logger.info("✅ All SeleniumRequests yielded to Scrapy — waiting for scheduler...")                  
         
                
     def is_relevant(self, url, snippet=""):
         """
         Determines if a URL/snippet is contextually related to oil & gas.
-        Uses layered logic: keyword match + fuzzy score + co-occurrence + density + URL hints.
+        Uses layered logic: keyword match + co-occurrence + density + URL hints.
         """
         text = f"{url} {snippet}".lower()
 
         # --- Quick denylist filter ---
-        if any(d in text for d in DENYLIST_DOMAINS):
+        if is_denied(url):
             return False
 
         # --- Tokenize to avoid partial word matches ---
         tokens = re.findall(r"\b[a-zA-Z][a-zA-Z0-9\-]{1,}\b", text)
-        token_text = " ".join(tokens)
         total_tokens = len(tokens) or 1
 
         
-        match_count=0
         score=0
         matched_keywords = set()
 
-        # --- 1️⃣ Exact keyword and multi-word match ---
-        
+        # --- 1️⃣ Exact keyword and multi-word match (whole words only) ---
         for kw in OILGAS_KEYWORDS:
             kw_low = kw.lower()
+            if kw_low in matched_keywords:
+                continue
             # Allow multi-word keyword handling like "crude oil"
             if " " in kw_low:
-                if kw_low in text:
+                if re.search(rf"\b{re.escape(kw_low)}\b", text):
                     score += 3
                     matched_keywords.add(kw_low)
-            else:
-                if kw_low in tokens:
-                    score += 2
-                    matched_keywords.add(kw_low)
+            elif kw_low in tokens:
+                score += 1 if kw_low in WEAK_KEYWORDS else 2
+                matched_keywords.add(kw_low)
 
-        # Early reject: no hits at all
-        if not matched_keywords and len(tokens)>30:
-            return False            
-
-        # --- Apply semantic logic ---
-        # 2️⃣ Fuzzy similarity (semantic approximation)
-        fuzzy_score=0
-        for kw in OILGAS_KEYWORDS:
-            for token in tokens[:600]:
-                fuzzy = fuzz.partial_ratio(kw.lower(), token)
-
-            
-                if fuzzy>85:
-                    score+=2
-                elif fuzzy >70:
-                    score+=1   
-
-        #total_score = match_count+ fuzzy_score
-
-         # --- 3️⃣ Context pair boosts ---
-        context_pairs = [("drilling", "rig"), ("offshore", "platform"), ("refinery", "output"), 
-                          ("exploration", "well"), ("pipeline", "transport"), ("production", "capacity"),
-                            ("barrels", "day"),("upstream", "operations"), ("midstream", "logistics"),
-                            ("downstream", "retail"),]
+        # --- 3️⃣ Context pair boosts ---
+        context_pairs = [("drilling", "rig"), ("offshore", "platform"), ("refinery", "output"),
+                         ("exploration", "well"), ("pipeline", "transport"), ("production", "capacity"),
+                         ("barrels", "day"), ("upstream", "operations"), ("midstream", "logistics"),
+                         ("downstream", "retail"),]
+        token_set = set(tokens)
         for a, b in context_pairs:
-            if a in token_text and b in token_text:
+            if a in token_set and b in token_set:
                 score+=3
 
         # --- 4️⃣ URL / domain hints ---
+        url_hint = False
         if re.search(r"/(oil|gas|refinery|pipeline|energy|upstream|downstream)/", url):
             score+=4
+            url_hint = True
         if  any(kw in url for kw in ["oilgas", "rigzone", "ogj", "petroleum"]):
             score+=2
+            url_hint = True
+
+        if not url_hint and not (matched_keywords - WEAK_KEYWORDS):
+            return False
 
         # --- 5️⃣ Density check (filter generic mentions) ---
     
@@ -576,23 +547,9 @@ class OilGasSpider(scrapy.Spider):
         # --- 6️⃣ Final confidence threshold ---      
 
 
-        # --- Fallback: check for related sector words ---
-        related_terms = [
-            "oil", "gas", "petroleum", "refinery", "pipeline", "drilling",
-            "upstream", "midstream", "downstream", "energy", "rig", "fuel",
-            "petrochemical", "hydrogen", "exploration", "crude oil", "well",
-            "central processing facility", "reservoir", "porosity", "fracking",
-            "gasification", "barrels per day", "LPG", "oil retail sector",
-            "offshore", "onshore", "distillation unit", "cracking",
-            "hydrocracking", "catalytic reforming", "desulfurization",
-            "petrochemicals", "lubricants", "gasoline", "diesel", "jet fuel",
-            "bitumen", "fuel retail", "distribution network", "marketing outlet",
-            "refinery throughput"
-        ]
-        if any(rt in tokens for rt in related_terms):
+        # --- Bonus for any specific sector word ---
+        if matched_keywords - WEAK_KEYWORDS:
             score+=1
-
-
 
         # --- 6️⃣ Final confidence threshold + density ---
         density= score/total_tokens
@@ -617,7 +574,9 @@ class OilGasSpider(scrapy.Spider):
         url = response.url.split("#")[0].rstrip("/")
         current_domain = urlparse(response.url).netloc.replace("www.","")
 
-        self.domain_start_time.setdefault(current_domain, time.time())
+        # Record the URL as requested too, since a redirect changes response.url
+        request = getattr(response, "request", None)
+        self.finished.add((request.url if request else response.url).rstrip("/"))
 
         if self.detect_stall(current_domain):
             self.logger.warning(f"⏩ Skipping stalled domain early: {current_domain}")
@@ -633,7 +592,7 @@ class OilGasSpider(scrapy.Spider):
             return  
 
         if response.status in [408, 500, 503]:
-            self.detect_stall(current_domain, reason=f"HTTP {response.status}")
+            self.record_failure(current_domain)
             return
 
         if response.url.endswith(".xml") or "sitemap" in response.url.lower():
@@ -663,33 +622,14 @@ class OilGasSpider(scrapy.Spider):
         #self.brain.run_metrics["depth_limit"] 
 
 
+        self.domain_failures[current_domain] = 0
         self.domain_page_count[current_domain]= self.domain_page_count.get(current_domain, 0)+1
-        self.domain_start_time.setdefault(current_domain, time.time())
 
-        # calculate  elapsed time and pages seen
-        elapsed = time.time() - self.domain_start_time[current_domain]
-        page_count = self.domain_page_count[current_domain]
-
-        if not hasattr(self, "same_domain_count"):
-            self.same_domain_count = 0
-            self.last_domain = None
-
-        # ⚙️ Activity-based stall detection
-        if elapsed > 600 and page_count < 20:  # 10 minutes, <20 pages => probably stuck
-            self.logger.warning(f"⏩ Stalled on {current_domain} for {elapsed:.1f}s with only {page_count} pages — skipping domain.")
+        if self.domain_page_count[current_domain] > MAX_PAGES_PER_DOMAIN:
+            self.logger.info(f"🛑 Capped at {MAX_PAGES_PER_DOMAIN} pages for {current_domain}")
             self.stalled_domains.add(current_domain)
             return
 
-        if page_count >350:
-            self.logger.info(f"🛑 Capped at 350 pages for {current_domain}")
-            self.stalled_domains.add(current_domain)
-            return
-
-        if current_domain in self.stalled_domains:
-            self.logger.debug(f"⏩ Domain already exhausted: {current_domain}")
-            return
-
-             
         # --- Respect adaptive depth limit ---
         if current_depth > MAX_DEPTH:
             self.logger.info(f"[SKIP] Depth limit reached for {url}")
@@ -721,9 +661,9 @@ class OilGasSpider(scrapy.Spider):
                 self.relevant_domains.add(base_domain)
                 is_rel = True 
                 self.logger.info(f"🌍 Marked domain as oil & gas relevant: {base_domain}")
-            else
+            else:
                 self.logger.debug(f"[SKIP] Irrelevant domain: {base_domain}")
-        else
+        else:
             is_rel = True                     
 
         if not page_text:
@@ -756,23 +696,29 @@ class OilGasSpider(scrapy.Spider):
 
         # --- Discover new external domains ---
         raw_links = response.xpath("//a[@href]/@href").getall()
-        links = [urljoin(response.url, href) for href in raw_links if href.startswith("http")]
-        
+        links = []
+        for href in raw_links:
+            absolute = urljoin(response.url, href.strip()).split("#")[0]
+            if urlparse(absolute).scheme in ("http", "https"):
+                links.append(absolute)
+        links = list(dict.fromkeys(links))
+
         for link in links:
             parsed = urlparse(link)
             base_domain = parsed.netloc.replace("www.","")
+            internal = base_domain == current_domain
 
-            if not base_domain or base_domain == current_domain:
+            if not base_domain or is_denied(link):
                 continue
-            if any(d in base_domain for d in DENYLIST_DOMAINS):
+            if parsed.path.lower().endswith(SKIP_EXTENSIONS):
                 continue
             if base_domain not in self.relevant_domains:
-                if not self.is_relevant(link, snippet):
-                    continue   
-            
+                # an irrelevant site's own pages are not followed
+                if internal or not self.is_relevant(link, snippet):
+                    continue
 
             # --- Add to discovered domains and buffer before merge ---
-            if base_domain not in self.discovered_domains:
+            if not internal and base_domain not in self.discovered_domains:
                 self.discovered_domains.add(base_domain)
                 self.discovered_buffer.add((base_domain, link))   
 
@@ -798,15 +744,19 @@ class OilGasSpider(scrapy.Spider):
                 priority = 5
             else:    
                 priority = self.compute_priority(link, snippet)
-            if link not in self.visited:
-                if self.domain_page_count.get(base_domain, 0) > 300:
-                    continue
-                heapq.heappush(self.pending, (-priority, link))
+            key = link.rstrip("/")
+            if key in self.visited or key in self.queued or self.detect_stall(base_domain):
+                continue
+            if self.domain_queued_count.get(base_domain, 0) >= MAX_PAGES_PER_DOMAIN:
+                continue
+            heapq.heappush(self.pending, (-priority, link))
 
-                if self.domain_page_count:
-                # Only crawl if high enough priority
-                    if priority >= 3:
-                        yield SeleniumRequest(url=link, callback=self.parse, dont_filter=True)
+            # Only crawl if high enough priority
+            if priority >= 3:
+                self.queued.add(key)
+                self.domain_queued_count[base_domain] = self.domain_queued_count.get(base_domain, 0) + 1
+                yield SeleniumRequest(url=link, callback=self.parse,
+                                      errback=self.handle_error, dont_filter=True)
 
         # --- Track data volume ---
         timestamp = datetime.utcnow().isoformat() + "Z"
@@ -840,7 +790,7 @@ class OilGasSpider(scrapy.Spider):
         }
 
         self.brain.tune(self.logger)
-        if self.brain.run_metrics["page_count"] %10==0:
+        if self.brain.run_metrics["pages"] %10==0:
             self.brain.save_stats() 
     def handle_sitemap(self, response):
         """Parse sitemap XML and yield SeleniumRequests for each listed <loc> URL."""
@@ -875,6 +825,7 @@ class OilGasSpider(scrapy.Spider):
 
         self.logger.warning(f"⚠️ Request failed or timed out: {url}")
         self.logger.debug(repr(failure))  # detailed traceback for debugging
+        self.record_failure(urlparse(url).netloc.replace("www.", ""))
 
         #   --- Remove from pending queue (to avoid infinite loop) ---
         if hasattr(self, "pending"):
@@ -897,14 +848,23 @@ class OilGasSpider(scrapy.Spider):
 
         # --- Save pending URLs (resume support) ---
         try:
-            if getattr(self, "pending", None):
+            done = self.finished | self.visited
+            unfinished = list(dict.fromkeys(
+                url for _, url in self.pending if url.rstrip("/") not in done))
+            if unfinished:
                 with open("pending_backup.txt", "w", encoding="utf-8") as f:
-                    for _, url in self.pending:
+                    for url in unfinished:
                         f.write(url+"\n")
-            else:
-                self.logger.info(f"💾 Saved {len(self.pending)} pending URLs before shutdown.") 
+                self.logger.info(f"💾 Saved {len(unfinished)} pending URLs before shutdown.")
+            elif self.backup_loaded and os.path.exists("pending_backup.txt"):
+                os.remove("pending_backup.txt")  # nothing left to resume
         except Exception as e:
-            self.logger.warning(f"⚠️ Could not save pending URLs: {e}")  
+            self.logger.warning(f"⚠️ Could not save pending URLs: {e}")
+
+        try:
+            self.brain.save_stats()
+        except Exception as e:
+            self.logger.warning(f"⚠️ Could not save domain stats: {e}")
 
         try:
             with open("blacklist.json", "w", encoding="utf-8") as f:
