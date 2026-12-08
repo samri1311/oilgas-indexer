@@ -1,4 +1,8 @@
 from oilgas_indexer.utils.text_cleaner import clean_text
+import sys
+
+# Windows redirects use a code page without emoji; do not crash on them
+sys.stdout.reconfigure(errors="replace")
 
 html = """
 <html>

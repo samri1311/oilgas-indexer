@@ -8,6 +8,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, WebDriverException
 import time
 import logging
+from urllib.parse import urlparse
 from webdriver_manager.chrome import ChromeDriverManager
 
 
@@ -16,6 +17,14 @@ class SmartSeleniumMiddleware:
         self.log = logging.getLogger("SmartSeleniumMiddleware")
         self.driver = self._create_driver()
         self.page_counter = 0
+        self.last_visit = {}  # host -> when its last page finished loading
+
+    def _wait_for_site(self, host, delay):
+        """Pause only if this site was loaded less than `delay` seconds ago."""
+        if host in self.last_visit:
+            remaining = delay - (time.monotonic() - self.last_visit[host])
+            if remaining > 0:
+                time.sleep(remaining)
 
     def _create_driver(self):
         chrome_options = Options()
@@ -59,6 +68,14 @@ class SmartSeleniumMiddleware:
 
     def process_request(self, request, spider):
         """Render JS-heavy pages using Selenium before passing HTML to Scrapy."""
+        parsed = urlparse(request.url)
+        if parsed.path == "/robots.txt":
+            return None  # let Scrapy fetch it as plain text; Chrome would wrap it in HTML
+        if request.meta.get("no_browser"):
+            return None  # documents and their listings are fetched directly
+
+        host = parsed.netloc.lower().replace("www.", "")
+        self._wait_for_site(host, spider.settings.getfloat("SITE_DELAY", 3))
         try:
             if self.driver is None:
                 self._restart_driver(spider)
@@ -78,17 +95,18 @@ class SmartSeleniumMiddleware:
 
                 # --- Try clicking "Load more" buttons if visible ---
                 try:
+                    # Buttons only: clicking a "View more" link would leave the page
+                    label = "translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')"
                     load_more = self.driver.find_elements(
                         "xpath",
-                        "//*[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'load more') or "
-                        "contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'show more') or "
-                        "contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'view more')]"
+                        f"//button[not(ancestor::a)][contains({label}, 'load more') or "
+                        f"contains({label}, 'show more') or contains({label}, 'view more')]"
                     )
                     if load_more:
                         try:
                             self.driver.execute_script("arguments[0].scrollIntoView(true);", load_more[0])
                             self.driver.execute_script("arguments[0].click();", load_more[0])
-                            time.slep(2)
+                            time.sleep(2)
                         except Exception as e:
                             # Fallback: JS-based click
                             self.log.debug(f"[LoadMore] Click failed: {e}")
@@ -99,8 +117,10 @@ class SmartSeleniumMiddleware:
                 # --- Try clicking pop-ups like Accept/OK/Close ---
                 try:
                     self.driver.execute_script("""
-                        for (let el of document.querySelectorAll('button, a')) {
-                            if (/accept|agree|close|ok/i.test(el.innerText)) el.click();
+                        // Buttons only, and the whole label must match, so links are never followed
+                        const labels = /^(accept|accept all|accept cookies|accept all cookies|allow all|i accept|i agree|agree|got it|ok|okay|close)$/i;
+                        for (let el of document.querySelectorAll('button, input[type="button"]')) {
+                            if (labels.test((el.innerText || el.value || '').trim())) el.click();
                         }
                     """)
                 except Exception:
@@ -115,6 +135,7 @@ class SmartSeleniumMiddleware:
             # Wait for JS-heavy sections to stabilize
             time.sleep(2)
             html = self.driver.page_source
+            current_url = self.driver.current_url  # read before any restart
             self.page_counter += 1
 
             # Restart Selenium after every 80 pages (memory cleanup)
@@ -124,7 +145,7 @@ class SmartSeleniumMiddleware:
 
             # Return rendered HTML as Scrapy Response
             return HtmlResponse(
-                url=self.driver.current_url,
+                url=current_url,
                 body=html,
                 encoding="utf-8",
                 request=request,
@@ -146,6 +167,9 @@ class SmartSeleniumMiddleware:
         except Exception as e:
             spider.logger.error(f"❌ Unexpected Selenium error on {request.url}: {e}")
             return HtmlResponse(url=request.url, status=500, request=request)
+
+        finally:
+            self.last_visit[host] = time.monotonic()
 
     def __del__(self):
         """Ensure driver quits cleanly on shutdown."""

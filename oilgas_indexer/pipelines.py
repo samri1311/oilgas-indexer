@@ -21,6 +21,17 @@ BACKLINK_FILE = os.path.join(DATA_DIR, "backlink_index.json")
 
 WHITESPACE_RE =re.compile(r"\s+")
 
+# Pages already saved, kept with the corpus so that later runs do not save them again.
+# Moving or emptying the corpus folder also resets this record.
+SAVED_INDEX = os.path.join(CORPUS_DIR, "_saved_urls.index")
+
+
+def load_saved_urls():
+    if not os.path.exists(SAVED_INDEX):
+        return set()
+    with open(SAVED_INDEX, "r", encoding="utf-8") as f:
+        return {line.strip() for line in f if line.strip()}
+
 def ensure_dir():
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(CORPUS_DIR, exist_ok=True)
@@ -114,20 +125,15 @@ class PersistentQueuePipeline:
 
         spider.logger.info(f"🧹 Cleaned & saved {url} ({size_kb:.2f} KB) → {filename}")
 
+        # Remember the page, under the address requested too in case it redirected
+        keys = {u.rstrip("/") for u in (url, item.get("requested_url")) if u}
+        with open(SAVED_INDEX, "a", encoding="utf-8") as f:
+            for key in sorted(keys - spider.saved):
+                f.write(key + "\n")
+        spider.saved.update(keys)
+
+        # The per-domain page cap is enforced by the spider
         spider.domain_counts[domain] = spider.domain_counts.get(domain, 0) + 1
-
-        domain_pages = [u for u in spider.visited if domain in u]
-        if len(domain_pages) > 350:  #  cap for irrelevant / huge domains
-            spider.logger.info(f"🛑 Capped at {len(domain_pages)} pages for {domain}")
-
-            spider.pending = [
-                entry for entry in spider.pending
-                if domain not in entry[1]
-            ]
-            spider.visited.add(f"{domain}#CAPPED")
-
-            with open(PENDING_FILE, "w", encoding="utf-8"):
-                json.dump(spider.pending, f, indent=2)
-        return item    
+        return item
 
         

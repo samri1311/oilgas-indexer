@@ -31,7 +31,16 @@ ADDONS = {}
 #USER_AGENT = "oilgas_indexer (+http://www.yourdomain.com)"
 
 # Obey robots.txt rules
-ROBOTSTXT_OBEY = False
+ROBOTSTXT_OBEY = True
+
+# Seconds to wait before loading another page from the same site in the browser.
+# DOWNLOAD_DELAY and AutoThrottle below do not apply to browser-loaded pages.
+SITE_DELAY = 3
+
+# Ministry documents are fetched directly, one at a time, five seconds apart
+DOWNLOAD_SLOTS = {
+    "documents": {"concurrency": 1, "delay": 5, "randomize_delay": False},
+}
 
 # Concurrency and throttling settings
 CONCURRENT_REQUESTS = 4
@@ -58,8 +67,8 @@ LOG_LEVEL = "INFO"
 #    "oilgas_indexer.middlewares.OilgasIndexerSpiderMiddleware": 543,
 #}
 
-# Persist spider state so Scrapy scheduler can resume
-JOBDIR = os.path.join("crawl_state", "oilgas")
+# Resume is handled by the spider (pending_backup.txt). JOBDIR is left unset so
+# Scrapy does not keep a second copy of the queue.
 
 # Selenium integration (scrapy-selenium middleware or our custom middleware)
 SELENIUM_DRIVER_NAME = "chrome"
