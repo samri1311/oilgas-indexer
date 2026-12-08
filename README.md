@@ -1,8 +1,8 @@
 # Oil & Gas Intelligent Web Indexer
 
-An intelligent domain-specific web crawler designed to automatically discover, crawl, filter, and index oil & gas industry related web content.
+A domain-specific web crawler that discovers, crawls, filters and saves oil & gas industry web content.
 
-The system uses focused crawling techniques and domain-aware relevance evaluation to extract high-quality information from corporate websites, regulatory portals, industry news platforms, and research institutions.
+It uses focused crawling and keyword-based relevance checks to collect text from corporate websites, regulatory portals, industry news platforms and research institutions.
 
 This project demonstrates how automated web intelligence systems can be built for specialized industries using Python-based crawling frameworks.
 
@@ -14,179 +14,154 @@ The oil & gas industry generates large volumes of unstructured information acros
 
 Manually collecting this information is inefficient and difficult to scale.
 
-This project implements an **Intelligent Oil & Gas Web Crawler System** that:
+This project implements an **Oil & Gas Web Crawler** that:
 
-- Automatically discovers relevant industry websites
+- Starts from a hand-picked list of industry websites and discovers more from their links
 - Extracts and cleans textual data
 - Filters pages using domain-specific relevance detection
-- Stores structured text datasets for analytics and research
-
-The crawler is designed to operate continuously while adapting its crawling behavior based on domain performance and content relevance.
+- Stores text datasets for analytics and research
 
 ---
 
 ## Key Features
 
-• Focused crawling for oil & gas domain  
-• Automated web scraping using Scrapy  
-• Dynamic website rendering using Selenium  
-• Domain-specific keyword relevance detection  
+• Focused crawling for the oil & gas domain  
+• Web crawling using Scrapy  
+• Dynamic website rendering using Selenium and headless Chrome  
+• Keyword-based relevance detection  
 • Data cleaning and text extraction  
-• Adaptive crawl prioritization  
-• Domain reputation tracking and stall detection  
-• Structured data corpus generation  
+• Sites take turns, so one large site does not crowd out the others  
+• Follows `robots.txt` and pauses before revisiting a site  
+• Skips sign-in pages, anti-bot block pages and repeatedly failing sites  
+• Resumes unfinished URLs on the next run  
 
 ---
 
 ## Technology Stack
 
-Programming Language
-
-- Python
-
-Web Crawling Framework
-
-- Scrapy
-
-Dynamic Page Rendering
-
-- Selenium WebDriver
-
-HTML Parsing
-
-- BeautifulSoup
-
-Text Processing
-
-- Custom NLP utilities
-
-Data Storage
-
-- File-based structured corpus
+| Purpose | Tool |
+|---|---|
+| Programming language | Python (tested on 3.11) |
+| Web crawling | Scrapy |
+| Dynamic page rendering | Selenium WebDriver with Google Chrome |
+| HTML parsing and text cleaning | BeautifulSoup and lxml |
+| Data storage | One text file per website |
 
 ---
 
-## System Architecture
+## How It Works
 
-The system follows a modular architecture consisting of multiple components:
-
-1. **Seed and Domain Management Layer**
-   - Initializes crawling using predefined oil & gas websites
-   - Maintains discovered domains and URL lists
-
-2. **Crawling Engine**
-   - Implemented using Scrapy
-   - Handles large-scale asynchronous crawling
-
-3. **Dynamic Page Handler**
-   - Uses Selenium to render JavaScript-heavy websites
-
-4. **Relevance Evaluation Module**
-   - Uses keyword detection and contextual scoring
-   - Filters non-relevant pages
-
-5. **Adaptive Intelligence Module**
-   - Tracks crawl performance
-   - Adjusts crawling priorities dynamically
-
-6. **Data Storage Layer**
-   - Stores cleaned textual content by domain
-   - Maintains metadata for each page
-
----
-
-## Workflow
-
-1. Seed URLs are loaded from trusted oil & gas websites
-2. The crawler fetches web pages using Scrapy
-3. Selenium renders dynamic content when required
-4. Extracted pages are evaluated using domain-specific keywords
-5. Relevant pages are cleaned and processed
-6. New URLs are prioritized for future crawling
-7. Cleaned data is stored in a structured corpus
+1. URLs are loaded from the seed list, `known_domains.txt`, `external_seeds.txt` and any unfinished URLs from the last run
+2. Each page is rendered in headless Chrome, if the site's `robots.txt` allows it
+3. The page text is cleaned
+4. Pages from seed sites are kept; pages from other sites are kept only if their text passes the relevance check
+5. The site's own links are followed. Links to other sites are followed if their address or link text looks relevant
+6. Kept pages are saved to `data/corpus/`
 
 ---
 
 ## Sample Keywords Used for Relevance Detection
 
-Examples of oil & gas related keywords used by the crawler:
+- oil, gas, petroleum, crude oil
+- refinery, pipeline, drilling
+- upstream, midstream, downstream
+- offshore, onshore
+- petrochemical, LPG, bitumen
 
-- crude oil
-- natural gas
-- refinery
-- drilling rig
-- hydrocarbon
-- pipeline infrastructure
-- upstream operations
-- downstream processing
-- petrochemical
-- LNG
-- energy transition
-
-These keywords help filter relevant industry content during crawling.
+The full list is `OILGAS_KEYWORDS` in `oilgas_indexer/spiders/ind_spider.py`.
 
 ---
 
 ## Project Structure
 
-oilgas_indexer
-│
-├── spiders/
-│ └── oilgas_spider.py
-│
-├── utils/
-│ ├── relevance_evaluation.py
-│ ├── priority_scheduler.py
-│ └── domain_reputation.py
-│
-├── data/
-│ └── corpus/
-│
-├── config/
-│ └── keywords.py
-│
+```text
+oilgas-indexer/
+├── oilgas_indexer/
+│   ├── spiders/
+│   │   └── ind_spider.py      # crawler, seed list, relevance checks
+│   ├── utils/
+│   │   ├── text_cleaner.py    # HTML to clean text
+│   │   └── crawler_brain.py   # per-domain statistics
+│   ├── middlewares.py         # page loading in Chrome, delay between visits
+│   ├── pipelines.py           # saves pages to the corpus
+│   └── settings.py
+├── tests/
+├── data/corpus/               # collected text
+├── discover_seeds.py          # helper scripts
+├── feed_collector.py
+├── index_search.py
 ├── requirements.txt
-└── README.md
-
+└── scrapy.cfg
+```
 
 ---
 
 ## Installation
 
-Clone the repository:
+You need Python and Google Chrome.
 
+```bash
 git clone https://github.com/samri1311/oilgas-indexer.git
-
 cd oilgas-indexer
-
-Install dependencies:
-
-pip install -r requirements.txt
-
+python -m pip install -r requirements.txt
+```
 
 ---
 
 ## Running the Crawler
 
-Run the crawler using Scrapy:
+Run this from the project folder:
 
-scrapy crawl oilgas_spider
+```bash
+scrapy crawl oilgas_indexer
+```
 
+To also write a log file, create a `logs` folder first, then run:
 
-The crawler will begin collecting and processing oil & gas industry data.
+```bash
+scrapy crawl oilgas_indexer --logfile logs/run.txt
+```
+
+Press `Ctrl+C` once to stop cleanly. Unfinished URLs are saved to `pending_backup.txt` and resumed next time. Delete that file to start fresh.
+
+### Settings
+
+| Setting | Where | Default |
+|---|---|---|
+| Seed websites (`start_urls`) | `spiders/ind_spider.py` | Industry sites |
+| Pages per website (`MAX_PAGES_PER_DOMAIN`) | `spiders/ind_spider.py` | 350 |
+| Seconds before revisiting a site (`SITE_DELAY`) | `settings.py` | 3 |
+
+---
+
+## Running the Tests
+
+The tests need no network or browser.
+
+```bash
+python -m unittest discover tests -t .
+```
 
 ---
 
 ## Output
 
-The crawler generates a structured dataset containing:
+Text is saved in `data/corpus/`, one file per website. Each entry contains:
 
-- cleaned textual content
+- crawl timestamp (UTC)
 - source URL
-- crawl timestamp
-- domain information
+- text size
+- cleaned text
 
-Output is stored in domain-wise files for easy analysis.
+Pages with less than 300 characters of text are not saved.
+
+---
+
+## Known Limitations
+
+- Pages load one at a time, so large crawls are slow
+- Some sites block automated visitors; their pages are skipped
+- The helper scripts have known bugs: `discover_seeds.py` queries the wrong Wikidata item, `feed_collector.py` misses some feeds, and `index_search.py` reads a folder that does not exist
 
 ---
 
