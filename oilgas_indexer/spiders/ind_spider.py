@@ -18,6 +18,8 @@ import random
 import logging
 from oilgas_indexer.utils.text_cleaner import clean_text
 from oilgas_indexer.utils.crawler_brain import CrawlerBrain
+from oilgas_indexer.pipelines import load_saved_urls
+from oilgas_indexer.documents import DocumentCollector
 
 OILGAS_KEYWORDS = [
     "oil", "gas", "petroleum", "refinery", "pipeline",
@@ -265,7 +267,11 @@ class OilGasSpider(scrapy.Spider):
         self.domain_failures={}
         self.load_blacklist()  # Scrapy does not call open_spider() on spiders
         self.finished = set()          # requested URLs that got a response
+        self.saved = load_saved_urls()  # saved by this or an earlier run
         self.backup_loaded = False
+        # Ministry documents: -a documents=only (nothing else) or -a documents=no (leave out)
+        self.documents_mode = str(kwargs.get("documents", "yes")).lower()
+        self.documents = DocumentCollector(self.logger)
         self.skip_domains = set()
         self.stalled_domains = set()
         self.last_new_domain_time = time.time()
@@ -336,6 +342,46 @@ class OilGasSpider(scrapy.Spider):
         count = self.domain_queued_count.get(domain, 0)
         self.domain_queued_count[domain] = count + 1
         return -count
+
+    def is_wanted_link(self, link, link_text, internal):
+        """True if this link points somewhere worth crawling."""
+        parsed = urlparse(link)
+        domain = parsed.netloc.replace("www.", "")
+        if not domain or is_denied(link):
+            return False
+        if parsed.path.lower().endswith(SKIP_EXTENSIONS) or is_account_page(link):
+            return False
+        if domain in self.relevant_domains:
+            return True
+        if internal:  # an irrelevant site's own pages are not followed
+            return False
+        # judge an outside link by its own address and link text
+        words = re.sub(r"[^a-z]+", " ", link.lower())
+        return self.is_relevant(link, f"{words} {link_text}")
+
+    def queue_link(self, link):
+        """Return a request for the link, or None if a repeat or a per-site limit rules it out."""
+        parsed = urlparse(link)
+        domain = parsed.netloc.replace("www.", "")
+        key = link.rstrip("/")
+        if (key in self.visited or key in self.queued or key in self.saved
+                or self.detect_stall(domain)):
+            return None
+        if self.domain_queued_count.get(domain, 0) >= MAX_PAGES_PER_DOMAIN:
+            return None
+        # Limit filter/sort variations of one page (?fl=Houston, ?fl=Doha, ...)
+        names = {name.lower() for name, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+        if names - PAGINATION_PARAMS:
+            variants = self.query_variants.setdefault(
+                (domain, parsed.path.rstrip("/"), frozenset(names)), set())
+            if key not in variants and len(variants) >= MAX_QUERY_VARIANTS:
+                return None
+            variants.add(key)
+        heapq.heappush(self.pending, (0, link))
+        self.queued.add(key)
+        return SeleniumRequest(url=link, callback=self.parse,
+                               errback=self.handle_error, dont_filter=True,
+                               priority=self.next_priority(domain))
 
     def load_new_external_seeds(self):
         new_seeds = []
@@ -409,6 +455,10 @@ class OilGasSpider(scrapy.Spider):
     """ 
         self.logger.info("🚀 start_requests() triggered — preparing URLs...")
 
+        if self.documents_mode == "only":
+            yield from self.documents.start_requests()
+            return
+
         for file in ["known_domains.txt", "external_seeds.txt"]:
             if os.path.exists(file):
                 with open(file, "r", encoding="utf-8") as f:
@@ -475,6 +525,11 @@ class OilGasSpider(scrapy.Spider):
         # Resumed URLs go first, then the seeds. All stay in `pending` until they get
         # a response, so an interrupted run does not lose them.
         to_request = []
+        # Skip what is already saved. The built-in seed sites are the exception: they are
+        # visited again to find new links, and their text is not saved twice.
+        backup_urls = [url for url in backup_urls if url.rstrip("/") not in self.saved]
+        all_start_urls = [url for url in all_start_urls
+                          if url in self.start_urls or url.rstrip("/") not in self.saved]
         for url in backup_urls + all_start_urls:
             key = url.rstrip("/")
             if key not in self.queued:
@@ -491,6 +546,8 @@ class OilGasSpider(scrapy.Spider):
                 dont_filter = True,
                 priority = self.next_priority(extract_domain(url)),
                 )
+        if self.documents_mode != "no":
+            yield from self.documents.start_requests()
         self.logger.info("✅ All SeleniumRequests yielded to Scrapy — waiting for scheduler...")                  
         
                
@@ -694,9 +751,10 @@ class OilGasSpider(scrapy.Spider):
         total_kb = self.domain_data_size[domain]
 
         # The page is written to the corpus by the item pipeline
-        if is_rel:
+        if is_rel and url not in self.saved:
             yield {
                 "url": url,
+                "requested_url": response.request.url if response.request else url,
                 "title": title,
                 "page_content": page_text,
                 "links": links,
@@ -710,22 +768,10 @@ class OilGasSpider(scrapy.Spider):
         # page's links trickle in between slow browser loads and other sites crowd it out.
         follow = []
         for link in links:
-            parsed = urlparse(link)
-            base_domain = parsed.netloc.replace("www.","")
+            base_domain = urlparse(link).netloc.replace("www.","")
             internal = base_domain == current_domain
-
-            if not base_domain or is_denied(link):
+            if not self.is_wanted_link(link, link_texts[link], internal):
                 continue
-            if parsed.path.lower().endswith(SKIP_EXTENSIONS) or is_account_page(link):
-                continue
-            if base_domain not in self.relevant_domains:
-                # an irrelevant site's own pages are not followed
-                if internal:
-                    continue
-                # judge an outside link by its own address and link text
-                words = re.sub(r"[^a-z]+", " ", link.lower())
-                if not self.is_relevant(link, f"{words} {link_texts[link]}"):
-                    continue
 
             # --- Add to discovered domains and buffer before merge ---
             if not internal and base_domain not in self.discovered_domains:
@@ -749,24 +795,9 @@ class OilGasSpider(scrapy.Spider):
                     self.discovered_buffer.clear()
                     self.last_merge_time = now                    
 
-            key = link.rstrip("/")
-            if key in self.visited or key in self.queued or self.detect_stall(base_domain):
-                continue
-            if self.domain_queued_count.get(base_domain, 0) >= MAX_PAGES_PER_DOMAIN:
-                continue
-            # Limit filter/sort variations of one page (?fl=Houston, ?fl=Doha, ...)
-            names = {name.lower() for name, _ in parse_qsl(parsed.query, keep_blank_values=True)}
-            if names - PAGINATION_PARAMS:
-                variants = self.query_variants.setdefault(
-                    (base_domain, parsed.path.rstrip("/"), frozenset(names)), set())
-                if key not in variants and len(variants) >= MAX_QUERY_VARIANTS:
-                    continue
-                variants.add(key)
-            heapq.heappush(self.pending, (0, link))
-            self.queued.add(key)
-            follow.append(SeleniumRequest(url=link, callback=self.parse,
-                                          errback=self.handle_error, dont_filter=True,
-                                          priority=self.next_priority(base_domain)))
+            request = self.queue_link(link)
+            if request:
+                follow.append(request)
 
         yield from follow
 
@@ -774,28 +805,28 @@ class OilGasSpider(scrapy.Spider):
         if self.brain.run_metrics["pages"] %10==0:
             self.brain.save_stats() 
     def handle_sitemap(self, response):
-        """Parse sitemap XML and yield SeleniumRequests for each listed <loc> URL."""
+        """Queue the <loc> URLs of a sitemap, under the same limits as links on a page."""
         try:
             soup = BeautifulSoup(response.text, "xml")
-            loc_tags = soup.find_all("loc")  
+            loc_tags = soup.find_all("loc")
             if not loc_tags:
-                self.logger.warning(f"⚠️ No <loc> tags found in sitemap: {response.url}") 
+                self.logger.warning(f"⚠️ No <loc> tags found in sitemap: {response.url}")
                 return
-            count = 0
+            sitemap_domain = urlparse(response.url).netloc.replace("www.", "")
+            follow = []
             for loc in loc_tags:
-                link = loc.text.strip()
-                if not link.startswith("http"):
+                link = strip_tracking(loc.text.strip().split("#")[0])
+                if urlparse(link).scheme not in ("http", "https"):
                     continue
-
-                count+=1
-                yield SeleniumRequest(
-                    url = link,
-                    callback = self.parse,
-                    dont_filter = True,
-                )
-            self.logger.info(f"🗺️ Extracted {count} URLs from sitemap: {response.url}")
+                internal = urlparse(link).netloc.replace("www.", "") == sitemap_domain
+                if self.is_wanted_link(link, "", internal):
+                    request = self.queue_link(link)
+                    if request:
+                        follow.append(request)
+            self.logger.info(f"🗺️ Queued {len(follow)} of {len(loc_tags)} URLs from sitemap: {response.url}")
+            yield from follow
         except Exception as e:
-             self.logger.error(f"❌ Failed to process sitemap {response.url}: {e}")                                 
+             self.logger.error(f"❌ Failed to process sitemap {response.url}: {e}")
 
     def handle_error(self, failure):
         # "Handle failed or timed-out SeleniumRequests gracefully"
@@ -835,7 +866,7 @@ class OilGasSpider(scrapy.Spider):
 
         # --- Save pending URLs (resume support) ---
         try:
-            done = self.finished | self.visited
+            done = self.finished | self.visited | self.saved
             unfinished = list(dict.fromkeys(
                 url for _, url in self.pending if url.rstrip("/") not in done))
             if unfinished:

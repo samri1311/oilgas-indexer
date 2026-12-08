@@ -14,3 +14,5 @@ pending_backup.txt
 discovered_domains.txt
 new_external_seeds.txt
 relevant_domains.txt
+data/corpus/_saved_urls.index
+data/documents/

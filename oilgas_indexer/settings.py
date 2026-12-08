@@ -37,6 +37,11 @@ ROBOTSTXT_OBEY = True
 # DOWNLOAD_DELAY and AutoThrottle below do not apply to browser-loaded pages.
 SITE_DELAY = 3
 
+# Ministry documents are fetched directly, one at a time, five seconds apart
+DOWNLOAD_SLOTS = {
+    "documents": {"concurrency": 1, "delay": 5, "randomize_delay": False},
+}
+
 # Concurrency and throttling settings
 CONCURRENT_REQUESTS = 4
 CONCURRENT_REQUESTS_PER_DOMAIN = 2

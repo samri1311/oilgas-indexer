@@ -84,6 +84,7 @@ oilgas-indexer/
 │   │   └── crawler_brain.py   # per-domain statistics
 │   ├── middlewares.py         # page loading in Chrome, delay between visits
 │   ├── pipelines.py           # saves pages to the corpus
+│   ├── documents.py           # ministry PDF documents
 │   └── settings.py
 ├── tests/
 ├── data/corpus/               # collected text
@@ -123,7 +124,7 @@ To also write a log file, create a `logs` folder first, then run:
 scrapy crawl oilgas_indexer --logfile logs/run.txt
 ```
 
-Press `Ctrl+C` once to stop cleanly. Unfinished URLs are saved to `pending_backup.txt` and resumed next time. Delete that file to start fresh.
+Press `Ctrl+C` once to stop cleanly. Unfinished URLs are saved to `pending_backup.txt` and resumed next time. Saved pages are recorded in `data/corpus/_saved_urls.index` and are not saved again. To start completely fresh, delete `pending_backup.txt` and move the `data/corpus` folder away.
 
 ### Settings
 
@@ -132,6 +133,27 @@ Press `Ctrl+C` once to stop cleanly. Unfinished URLs are saved to `pending_backu
 | Seed websites (`start_urls`) | `spiders/ind_spider.py` | Industry sites |
 | Pages per website (`MAX_PAGES_PER_DOMAIN`) | `spiders/ind_spider.py` | 350 |
 | Seconds before revisiting a site (`SITE_DELAY`) | `settings.py` | 3 |
+
+---
+
+## Ministry Documents
+
+Every crawl also collects the PDF notices on the
+[Ministry of Petroleum and Natural Gas "What's New" page](https://mopng.gov.in/en/home/whatsnew),
+before other pages. Only documents not already downloaded are fetched, five seconds apart.
+
+To collect just these, which suits a daily or weekly check:
+
+```bash
+scrapy crawl oilgas_indexer -a documents=only
+```
+
+Use `-a documents=no` to leave them out. Results are in `data/documents/`:
+
+- `mopng_documents.csv`: date, title, address and file names
+- `mopng/`: the PDFs, with their text in matching `.txt` files
+
+Scanned PDFs have no text file, as they would need OCR. Check the site's terms before reusing its content.
 
 ---
 

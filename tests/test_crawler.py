@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from scrapy.exceptions import IgnoreRequest
-from scrapy.http import HtmlResponse, Request
+from scrapy.http import HtmlResponse, Request, XmlResponse
 from scrapy.settings import Settings
 from scrapy.spidermiddlewares.httperror import HttpError
 from twisted.python.failure import Failure
@@ -97,6 +97,30 @@ class LinkTests(InTempFolder):
         self.assertIn("https://www.oil-india.com/x", [r.url for r in requests[:2]])
 
 
+class SitemapTests(InTempFolder):
+    def sitemap(self, addresses):
+        locs = "".join(f"<url><loc>{address}</loc></url>" for address in addresses)
+        url = "https://www.bp.com/sitemap.xml"
+        body = f'<?xml version="1.0"?><urlset>{locs}</urlset>'
+        return XmlResponse(url, body=body, encoding="utf-8", request=Request(url))
+
+    def test_sitemap_links_obey_the_per_site_limit(self):
+        requests, _ = self.crawl(self.sitemap(f"https://www.bp.com/p{i}" for i in range(1000)))
+        self.assertEqual(len(requests), 350)
+
+    def test_sitemap_links_are_filtered_like_page_links(self):
+        addresses = ["https://www.bp.com/a", "https://www.bp.com/a/", "https://www.bp.com/r.pdf",
+                     "https://www.bp.com/login", "https://x.com/oil", "https://cakes.example/bread"]
+        requests, _ = self.crawl(self.sitemap(addresses))
+        self.assertEqual(requests, ["https://www.bp.com/a"])
+
+    def test_sitemap_links_take_turns_and_are_resumable(self):
+        output = list(self.spider.parse(self.sitemap(["https://www.bp.com/a", "https://www.bp.com/b"])))
+        self.assertEqual([request.priority for request in output], [0, -1])
+        self.assertTrue(all(request.errback for request in output))
+        self.assertEqual(len(self.spider.pending), 2)
+
+
 class SavingTests(InTempFolder):
     def test_only_relevant_pages_are_saved_from_unknown_sites(self):
         self.assertEqual(self.crawl(page("https://bakery.example", text=BAKERY_TEXT))[1], [])
@@ -118,6 +142,49 @@ class SavingTests(InTempFolder):
             self.assertEqual(f.read().count("https://new.example/a"), 1)
 
 
+class RepeatRunTests(InTempFolder):
+    def save(self, spider, response):
+        pipeline = PersistentQueuePipeline()
+        pipeline.open_spider(spider)
+        requests, items = self.crawl(response, spider)
+        for item in items:
+            pipeline.process_item(item, spider)
+        return requests, items
+
+    def test_a_later_run_does_not_save_or_request_a_page_again(self):
+        self.save(OilGasSpider(), page("https://new.example/a", request_url="https://new.example/old"))
+
+        later = OilGasSpider()
+        requests, items = self.save(later, page(
+            "https://new.example/a", ["/old", "/a", "/fresh"]))
+        self.assertEqual(items, [])  # revisited for its links, not saved again
+        self.assertEqual(requests, ["https://new.example/fresh"])
+        with open("data/corpus/new.example.txt", encoding="utf-8") as f:
+            self.assertEqual(f.read().count("==="), 2)  # one header line has two markers
+
+    def test_saved_pages_are_dropped_from_the_resume_list(self):
+        self.save(OilGasSpider(), page("https://new.example/a"))
+        with open("pending_backup.txt", "w") as f:
+            f.write("https://new.example/a\nhttps://new.example/b\n")
+        urls = [request.url for request in OilGasSpider().start_requests()]
+        self.assertNotIn("https://new.example/a", urls)
+        self.assertIn("https://new.example/b", urls)
+
+    def test_saved_start_addresses_are_skipped_except_built_in_seeds(self):
+        self.save(OilGasSpider(), page("https://found.example"))
+        self.save(OilGasSpider(), page("https://www.rigzone.com/"))
+        with open("known_domains.txt", "w") as f:
+            f.write("found.example\n")
+        urls = [request.url for request in OilGasSpider().start_requests()]
+        self.assertNotIn("https://found.example/", urls)
+        self.assertIn("https://www.rigzone.com/", urls)
+
+    def test_moving_the_corpus_away_forgets_saved_pages(self):
+        self.save(OilGasSpider(), page("https://new.example/a"))
+        os.rename("data/corpus", "corpus_old")
+        self.assertEqual(OilGasSpider().saved, set())
+
+
 class StateTests(InTempFolder):
     def test_blacklist_is_loaded_and_kept(self):
         with open("blacklist.json", "w") as f:
@@ -131,7 +198,8 @@ class StateTests(InTempFolder):
     def test_resume_keeps_unfinished_urls(self):
         with open("pending_backup.txt", "w") as f:
             f.write("https://a.example/oil\n")
-        urls = [request.url for request in self.spider.start_requests()]
+        urls = [request.url for request in self.spider.start_requests()
+                if not request.meta.get("no_browser")]
         self.assertEqual(urls[0], "https://a.example/oil")
         self.assertIn("https://www.rigzone.com/", urls)
         self.spider.close("shutdown")

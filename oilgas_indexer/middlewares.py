@@ -71,6 +71,8 @@ class SmartSeleniumMiddleware:
         parsed = urlparse(request.url)
         if parsed.path == "/robots.txt":
             return None  # let Scrapy fetch it as plain text; Chrome would wrap it in HTML
+        if request.meta.get("no_browser"):
+            return None  # documents and their listings are fetched directly
 
         host = parsed.netloc.lower().replace("www.", "")
         self._wait_for_site(host, spider.settings.getfloat("SITE_DELAY", 3))
