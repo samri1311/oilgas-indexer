@@ -58,8 +58,8 @@ LOG_LEVEL = "INFO"
 #    "oilgas_indexer.middlewares.OilgasIndexerSpiderMiddleware": 543,
 #}
 
-# Persist spider state so Scrapy scheduler can resume
-JOBDIR = os.path.join("crawl_state", "oilgas")
+# Resume is handled by the spider (pending_backup.txt). JOBDIR is left unset so
+# Scrapy does not keep a second copy of the queue.
 
 # Selenium integration (scrapy-selenium middleware or our custom middleware)
 SELENIUM_DRIVER_NAME = "chrome"

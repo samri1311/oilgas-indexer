@@ -1,7 +1,7 @@
 import scrapy
 import requests
 from scrapy_selenium import SeleniumRequest
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 from bs4 import BeautifulSoup
 import re
 import os
@@ -55,6 +55,15 @@ SKIP_EXTENSIONS = (
 
 MAX_PAGES_PER_DOMAIN = 350
 MAX_CONSECUTIVE_FAILURES = 5
+MAX_QUERY_VARIANTS = 3
+# Query strings made only of these name different content, so they are not limited
+PAGINATION_PARAMS = {"page", "p", "id", "articleid", "article_id"}
+
+# Page titles used by anti-bot and access-denied screens
+BLOCK_PAGE_TITLES = ("attention required! | cloudflare", "just a moment...", "access denied")
+
+def is_block_page(title):
+    return (title or "").strip().lower() in BLOCK_PAGE_TITLES
 
 def is_denied(url):
     """True if the URL's host is a denylisted domain or one of its subdomains."""
@@ -215,6 +224,7 @@ class OilGasSpider(scrapy.Spider):
         self.relevant_domains = {extract_domain(u) for u in self.start_urls if not is_denied(u)}
         self.queued = set()            # URLs already requested in this run
         self.domain_queued_count = {}
+        self.query_variants = {}
 
         self.discovered_buffer = set()
         self.last_merge_time = time.time()
@@ -595,6 +605,11 @@ class OilGasSpider(scrapy.Spider):
             self.record_failure(current_domain)
             return
 
+        if is_block_page(response.xpath("//title/text()").get()):
+            self.logger.warning(f"🚧 Blocked by the site, not saving: {url}")
+            self.record_failure(current_domain)
+            return
+
         if response.url.endswith(".xml") or "sitemap" in response.url.lower():
             self.logger.info(f"🗺️ Sitemap detected at {response.url} — delegating to handle_sitemap()")
             yield from self.handle_sitemap(response)
@@ -637,20 +652,6 @@ class OilGasSpider(scrapy.Spider):
 
         self.visited.add(url)
         page_text = clean_text(response.text) # clean snippet preview
-        
-        if page_text:
-            domain = urlparse(url).netloc.replace("www.","")
-            save_dir = "data/corpus"
-            os.makedirs(save_dir, exist_ok=True)
-            path = os.path.join(save_dir, f"{domain}.txt")
-
-            try: 
-                with open(path, "a", encoding="utf-8") as f:
-                    snippet = page_text.strip()[:12000]
-                    f.write(f"\n\n# --- {url} ---\n{snippet}\n")
-                self.logger.info(f"🧾 Saved snapshot for {domain} ({len(page_text)/1024:.1f} KB)")
-            except Exception as e:
-                self.logger.warning(f"⚠️ Could not save page for {url}: {e}")  
 
         is_rel = False
         snippet = page_text[:600].lower()
@@ -749,6 +750,14 @@ class OilGasSpider(scrapy.Spider):
                 continue
             if self.domain_queued_count.get(base_domain, 0) >= MAX_PAGES_PER_DOMAIN:
                 continue
+            # Limit filter/sort variations of one page (?fl=Houston, ?fl=Doha, ...)
+            names = {name.lower() for name, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+            if names - PAGINATION_PARAMS:
+                variants = self.query_variants.setdefault(
+                    (base_domain, parsed.path.rstrip("/"), frozenset(names)), set())
+                if key not in variants and len(variants) >= MAX_QUERY_VARIANTS:
+                    continue
+                variants.add(key)
             heapq.heappush(self.pending, (-priority, link))
 
             # Only crawl if high enough priority
@@ -767,17 +776,7 @@ class OilGasSpider(scrapy.Spider):
         self.domain_data_size[current_domain] = self.domain_data_size.get(current_domain, 0) + page_kb
         total_kb = self.domain_data_size[domain]
 
-        try:
-            safe_domain = current_domain.replace("/","_")
-            os.makedirs(f"data/corpus", exist_ok= True)
-            save_path = f"data/corpus/{safe_domain}.txt"
-            with open(save_path, "a", encoding = "utf-8") as f:
-                f.write(f"\n\n##### {title.strip() or 'No Title'} — {url}\n")
-                f.write(page_text[:50000])
-            self.logger.info(f"🧾 Saved page → {save_path}")
-        except Exception as e:
-            self.logger.error(f"❌ Failed to save {url}: {e}")   
-
+        # The page is written to the corpus by the item pipeline
         yield {
             "url": url,
             "title": title,

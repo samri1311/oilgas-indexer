@@ -78,11 +78,12 @@ class SmartSeleniumMiddleware:
 
                 # --- Try clicking "Load more" buttons if visible ---
                 try:
+                    # Buttons only: clicking a "View more" link would leave the page
+                    label = "translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')"
                     load_more = self.driver.find_elements(
                         "xpath",
-                        "//*[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'load more') or "
-                        "contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'show more') or "
-                        "contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'view more')]"
+                        f"//button[not(ancestor::a)][contains({label}, 'load more') or "
+                        f"contains({label}, 'show more') or contains({label}, 'view more')]"
                     )
                     if load_more:
                         try:
